@@ -10,14 +10,26 @@
     {
       "description": "Rust crates in one weekly pull request: the updates within the major.minor ranges Cargo.toml names, which only refresh Cargo.lock. A breaking release (a new major, or a new minor of a 0.x crate) is left out and gets its own pull request, so a crate whose API changed never holds back the others and their security fixes.",
       "matchManagers": ["cargo"],
-      "matchIsBreaking": false,
       "groupName": "Rust crates"
     },
     {
-      "description": "The Cargo.lock refresh joins the Rust crates pull request; matchIsBreaking never matches lock file maintenance.",
+      "description": "Breaking: a new major gets its own pull request.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["major"],
+      "groupName": null
+    },
+    {
+      "description": "Breaking under Cargo's rules: a new minor of a 0.x crate gets its own pull request.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "/^0\\./",
+      "groupName": null
+    },
+    {
+      "description": "The Cargo.lock refresh is part of that pull request and gives it its schedule. It also brings the patch of a crate whose breaking release waits.",
       "matchManagers": ["cargo"],
       "matchUpdateTypes": ["lockFileMaintenance"],
-      "groupName": "Rust crates"
+      "schedule": ["every weekend"]
     },
     {
       "description": "The estate-baseline commit of the CI gate is a custom manager below; the github-actions manager leaves it alone.",

@@ -1,14 +1,92 @@
 //! Drives the manycommander binary on a pty and reads its screen through `vt100`.
 #![allow(dead_code)]
 
-use expectrl::Session;
+use rustix::io::ioctl_fionbio;
+use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+use std::io::{Read, Write};
 use std::num::NonZeroU16;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+/// A process on a pty of its own, as the leader of a new session with that pty as its
+/// controlling terminal. Dropping it kills the process and reaps it. The benchmarks use it
+/// too (`benches/driver.rs`).
+pub struct PtyChild {
+    child: Child,
+    pty: pty_process::blocking::Pty,
+}
+
+impl PtyChild {
+    /// Starts `cmd` in a `cols`x`rows` terminal. Echo is off, so what a test types never
+    /// comes back as output.
+    pub fn spawn(cmd: Command, cols: u16, rows: u16) -> PtyChild {
+        // One at a time: pty-process opens the pty before it marks it close-on-exec. A child
+        // that another test starts in between would hold this terminal open, and closing it
+        // here would no longer hang it up.
+        static SPAWN: Mutex<()> = Mutex::new(());
+        let _one = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let (pty, pts) = pty_process::blocking::open().expect("open a pty");
+        let mut modes = tcgetattr(&pty).expect("read the pty's modes");
+        modes.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(&pty, OptionalActions::Now, &modes).expect("turn the pty's echo off");
+        pty.resize(pty_process::Size::new(rows, cols))
+            .expect("size the pty");
+        let child = pty_process::blocking::Command::from(cmd)
+            .spawn(pts)
+            .expect("spawn on the pty");
+        PtyChild { child, pty }
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.child.id().cast_signed()
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        self.pty
+            .resize(pty_process::Size::new(rows, cols))
+            .expect("resize the pty");
+    }
+
+    pub fn modes(&self) -> Termios {
+        tcgetattr(&self.pty).expect("read the pty's modes")
+    }
+
+    /// Reads what is there and never waits. 0: nothing is there, or no process has the
+    /// terminal open any more.
+    pub fn try_read(&mut self, buf: &mut [u8]) -> usize {
+        ioctl_fionbio(&self.pty, true).expect("make the pty non-blocking");
+        let n = self.pty.read(buf).unwrap_or(0);
+        // Writes wait for room.
+        ioctl_fionbio(&self.pty, false).expect("make the pty blocking");
+        n
+    }
+
+    pub fn write(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.pty.write_all(b)
+    }
+
+    /// The exit status, once the process has ended.
+    pub fn ended(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for PtyChild {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 pub struct Tui {
-    s: expectrl::session::OsSession,
+    s: PtyChild,
     pub parser: vt100::Parser,
     pub raw: Vec<u8>,
     answered_da1: bool,
@@ -142,10 +220,8 @@ impl Tui {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let mut s = Session::spawn(cmd).expect("spawn manycommander on a pty");
-        let _ = s.get_process_mut().set_window_size(cols, rows);
         let mut t = Tui {
-            s,
+            s: PtyChild::spawn(cmd, cols, rows),
             parser: vt100::Parser::new(cells(rows), cells(cols), 0),
             raw: Vec::new(),
             answered_da1: false,
@@ -167,25 +243,18 @@ impl Tui {
     /// the screen model, as a terminal window going fullscreen does.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.pump();
-        self.s
-            .get_process_mut()
-            .set_window_size(cols, rows)
-            .unwrap();
+        self.s.resize(cols, rows);
         self.parser.screen_mut().set_size(cells(rows), cells(cols));
     }
 
     /// Whether the pty is in canonical (line) mode, as a shell leaves it; raw mode turns
     /// that off.
     pub fn canonical(&self) -> bool {
-        let pty = self.s.get_process().get_raw_handle().unwrap();
-        rustix::termios::tcgetattr(&pty)
-            .unwrap()
-            .local_modes
-            .contains(rustix::termios::LocalModes::ICANON)
+        self.s.modes().local_modes.contains(LocalModes::ICANON)
     }
 
     pub fn pid(&self) -> i32 {
-        self.s.get_process().pid().as_raw()
+        self.s.pid()
     }
 
     /// For [`Tui::spawn_job`]: whether manycommander runs as a job of its shell, leading its
@@ -218,12 +287,11 @@ impl Tui {
         let mut buf = [0u8; 65536];
         loop {
             match self.s.try_read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
+                0 => break,
+                n => {
                     self.raw.extend_from_slice(&buf[..n]);
                     self.parser.process(&buf[..n]);
                 }
-                Err(_) => break,
             }
         }
         // Answer the startup probe (graphics, cell size, keyboard protocol, then DA1) and
@@ -289,9 +357,7 @@ impl Tui {
     }
 
     pub fn send(&mut self, b: &[u8]) {
-        use std::io::Write;
-        self.s.write_all(b).unwrap();
-        self.s.flush().unwrap();
+        self.s.write(b).unwrap();
     }
 
     /// Sends keys one event at a time, so escape sequences are not merged.
@@ -317,17 +383,12 @@ impl Tui {
 
     /// Waits for the process to exit; returns its exit code (or `128 + signal`).
     pub fn wait_exit(&mut self, timeout: Duration) -> Option<i32> {
-        use expectrl::process::unix::WaitStatus;
         let end = Instant::now() + timeout;
         while Instant::now() < end {
             self.pump();
-            match self.s.get_process().status() {
-                Ok(WaitStatus::Exited(_, c)) => {
-                    self.pump();
-                    return Some(c);
-                }
-                Ok(WaitStatus::Signaled(_, s, _)) => return Some(128 + s as i32),
-                _ => {}
+            if let Some(status) = self.s.ended() {
+                self.pump();
+                return status.code().or(status.signal().map(|s| 128 + s));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -382,13 +443,4 @@ pub fn graphics_query_id(raw: &[u8]) -> Option<u32> {
 
 pub fn find_last(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).rposition(|w| w == needle)
-}
-
-impl Drop for Tui {
-    fn drop(&mut self) {
-        let _ = self
-            .s
-            .get_process_mut()
-            .kill(expectrl::process::unix::Signal::SIGKILL);
-    }
 }

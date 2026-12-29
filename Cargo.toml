@@ -92,8 +92,9 @@ zstd = { version = "0.14", default-features = false }
 [dev-dependencies]
 blake3 = "1.8"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-expectrl = "0.9"
 insta = "1.48"
+# Runs the binary on a pty in the tests and benchmarks; built on rustix, like our own code.
+pty-process = "0.5"
 vt100 = "0.18"
 
 [profile.release]

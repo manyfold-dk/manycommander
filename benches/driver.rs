@@ -28,8 +28,10 @@
 #[allow(dead_code)]
 mod common;
 mod tdr3;
+/// The tests' pty harness, for its [`tui::PtyChild`].
+#[path = "../tests/common/tui.rs"]
+mod tui;
 
-use expectrl::Session;
 use manycommander::find::{self, FindMsg, FindSpec, Search};
 use manycommander::fsops::group::Group;
 use manycommander::fsops::job::{JobSpec, run_guarded};
@@ -43,7 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 struct Tui {
-    s: expectrl::session::OsSession,
+    s: tui::PtyChild,
     parser: vt100::Parser,
     raw: Vec<u8>,
     answered: usize,
@@ -83,10 +85,8 @@ impl Tui {
             // config nor writes the user's state.toml (its tabs would be restored).
             .env("XDG_STATE_HOME", scratch("state"))
             .env("XDG_CONFIG_HOME", scratch("config"));
-        let mut s = Session::spawn(cmd).expect("spawn");
-        let _ = s.get_process_mut().set_window_size(160, 50);
         Tui {
-            s,
+            s: tui::PtyChild::spawn(cmd, 160, 50),
             parser: vt100::Parser::new(
                 NonZeroU16::new(50).unwrap(),
                 NonZeroU16::new(160).unwrap(),
@@ -99,12 +99,13 @@ impl Tui {
     }
 
     fn pid(&self) -> i32 {
-        self.s.get_process().pid().as_raw()
+        self.s.pid()
     }
 
     fn pump(&mut self) {
         let mut buf = [0u8; 65536];
-        while let Ok(n) = self.s.try_read(&mut buf) {
+        loop {
+            let n = self.s.try_read(&mut buf);
             if n == 0 {
                 break;
             }
@@ -125,9 +126,7 @@ impl Tui {
     }
 
     fn send(&mut self, b: &[u8]) {
-        use std::io::Write;
-        self.s.write_all(b).unwrap();
-        self.s.flush().unwrap();
+        self.s.write(b).unwrap();
     }
 
     fn wait_for(&mut self, what: &str, t: Duration) -> bool {
@@ -146,23 +145,11 @@ impl Tui {
         let end = Instant::now() + t;
         while Instant::now() < end {
             self.pump();
-            if matches!(
-                self.s.get_process().status(),
-                Ok(expectrl::process::unix::WaitStatus::Exited(..))
-            ) {
+            if self.s.ended().is_some_and(|s| s.code().is_some()) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-}
-
-impl Drop for Tui {
-    fn drop(&mut self) {
-        let _ = self
-            .s
-            .get_process_mut()
-            .kill(expectrl::process::unix::Signal::SIGKILL);
     }
 }
 

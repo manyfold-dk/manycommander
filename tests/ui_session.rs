@@ -1,4 +1,4 @@
-//! The binary on a pty (expectrl + vt100): start and quit, signals, hand-offs, dialogs,
+//! The binary on a pty (pty-process + vt100): start and quit, signals, hand-offs, dialogs,
 //! tabs and the session restore.
 
 mod common;

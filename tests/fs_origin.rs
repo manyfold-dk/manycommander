@@ -1293,8 +1293,8 @@ mod app {
         let mut a = app(&l.path, &r.path);
         let fx = a.start();
         run(&mut a, fx);
-        for s in 0..2 {
-            a.sides[s].panel_mut().ensure_sorted();
+        for side in &mut a.sides {
+            side.panel_mut().ensure_sorted();
         }
         a.panel_mut().cursor_to_name(b"f");
 

@@ -8,7 +8,7 @@
 //! state, and never opens anything on the desktop.
 
 use super::{run_dir, wall};
-use expectrl::Session;
+use crate::tui::PtyChild;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -81,7 +81,7 @@ pub struct Seen {
 }
 
 pub struct Pty {
-    s: expectrl::session::OsSession,
+    s: PtyChild,
     pub parser: vt100::Parser,
     /// The first bytes of output: the probe's queries.
     head: Vec<u8>,
@@ -151,10 +151,8 @@ impl Pty {
         std::fs::create_dir_all(home.join("run")).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(home.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut s = Session::spawn(cmd).expect("spawn manycommander on a pty");
-        let _ = s.get_process_mut().set_window_size(o.cols, o.rows);
         let mut p = Pty {
-            s,
+            s: PtyChild::spawn(cmd, o.cols, o.rows),
             parser: vt100::Parser::new(
                 NonZeroU16::new(o.rows).expect("rows"),
                 NonZeroU16::new(o.cols).expect("cols"),
@@ -181,7 +179,7 @@ impl Pty {
     }
 
     pub fn pid(&self) -> i32 {
-        self.s.get_process().pid().as_raw()
+        self.s.pid()
     }
 
     /// Reads what is available, feeds the screen model, counts the sequences, and answers
@@ -190,9 +188,8 @@ impl Pty {
         let mut buf = vec![0u8; 1 << 16];
         loop {
             match self.s.try_read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => self.feed(&buf[..n]),
-                Err(_) => break,
+                0 => break,
+                n => self.feed(&buf[..n]),
             }
         }
         if !self.da1 && !self.term.silent && contains(&self.head, b"\x1b[c") {
@@ -312,9 +309,7 @@ impl Pty {
     }
 
     pub fn send(&mut self, b: &[u8]) {
-        use std::io::Write;
-        let _ = self.s.write_all(b);
-        let _ = self.s.flush();
+        let _ = self.s.write(b);
     }
 
     /// Sends keys one at a time, `gap` apart.
@@ -380,10 +375,7 @@ impl Pty {
         let end = Instant::now() + Duration::from_secs(10);
         while Instant::now() < end {
             self.pump();
-            if matches!(
-                self.s.get_process().status(),
-                Ok(expectrl::process::unix::WaitStatus::Exited(..))
-            ) {
+            if self.s.ended().is_some_and(|s| s.code().is_some()) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -393,10 +385,7 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        let _ = self
-            .s
-            .get_process_mut()
-            .kill(expectrl::process::unix::Signal::SIGKILL);
+        self.s.kill();
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
