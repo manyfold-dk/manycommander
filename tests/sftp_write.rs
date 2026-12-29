@@ -421,8 +421,8 @@ fn run(a: &mut App, fx: Vec<Effect>) -> Vec<Effect> {
             rest.extend(run(a, more));
         }
     }
-    for s in 0..2 {
-        a.sides[s].panel_mut().ensure_sorted();
+    for side in &mut a.sides {
+        side.panel_mut().ensure_sorted();
     }
     rest
 }
